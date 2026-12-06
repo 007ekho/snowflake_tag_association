@@ -11,11 +11,12 @@ locals {
       value       = a.value
       object_type = upper(a.object_type)
 
-      # "app_db.public.customers.email" -> "\"APP_DB\".\"PUBLIC\".\"CUSTOMERS\".\"EMAIL\""
-      # Existing quotes are stripped first, so quoted input is harmless.
+      # { database = "prod_core_db", schema = "crm", table = "customers", column = "phone" }
+      #   -> "\"PROD_CORE_DB\".\"CRM\".\"CUSTOMERS\".\"PHONE\""
+      # compact() drops the parts left out (null), so a SCHEMA becomes "\"PROD_CORE_DB\".\"CRM\"".
       object_identifiers = [
-        for id in a.object_identifiers :
-        join(".", [for part in split(".", replace(id, "\"", "")) : "\"${upper(part)}\""])
+        for o in a.objects :
+        join(".", [for part in compact([o.database, o.schema, o.table, o.column]) : "\"${upper(part)}\""])
       ]
     }
   }
