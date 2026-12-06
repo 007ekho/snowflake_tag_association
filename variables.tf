@@ -28,21 +28,31 @@ variable "tag_schema" {
 variable "assignments" {
   description = <<-EOT
     Stable key => one tag value applied to one or more objects of one type.
-      tag                - tag name, e.g. "PII_TYPE"
-      value              - tag value, e.g. "EMAIL"
-      object_type        - COLUMN, TABLE, VIEW, SCHEMA, DATABASE, WAREHOUSE, ...
-      object_identifiers - unquoted dotted names, e.g. "APP_DB.PUBLIC.CUSTOMERS.EMAIL"
+      tag         - tag name, e.g. "PII_TYPE"
+      value       - tag value, e.g. "EMAIL"
+      object_type - DATABASE | SCHEMA | TABLE | VIEW | MATERIALIZED VIEW | DYNAMIC TABLE | COLUMN
+      objects     - list of { database, schema, table, column }; fill only the
+                    parts the type needs:
+                      DATABASE -> database
+                      SCHEMA   -> database, schema
+                      TABLE    -> database, schema, table   (VIEW etc.: put the view name in table)
+                      COLUMN   -> database, schema, table, column
     Keep keys stable: renaming a key removes and re-adds the tag.
   EOT
   type = map(object({
-    tag                = string
-    value              = string
-    object_type        = string
-    object_identifiers = list(string)
+    tag         = string
+    value       = string
+    object_type = string
+    objects = list(object({
+      database = string
+      schema   = optional(string)
+      table    = optional(string)
+      column   = optional(string)
+    }))
   }))
   default = {}
 
-  # --- Names ---------------------------------------------------------------
+  # --- Tag and value -------------------------------------------------------
   validation {
     condition     = alltrue([for a in values(var.assignments) : can(regex("^[A-Za-z_][A-Za-z0-9_$]*$", a.tag))])
     error_message = "tag must be a plain tag name (e.g. PII_TYPE); database and schema are added for you."
@@ -53,79 +63,80 @@ variable "assignments" {
     error_message = "value must not be empty."
   }
 
+  # --- Object type ---------------------------------------------------------
   validation {
-    condition     = alltrue([for a in values(var.assignments) : can(regex("^[A-Za-z]+( [A-Za-z]+)*$", a.object_type))])
-    error_message = "object_type must be words like COLUMN, TABLE or MATERIALIZED VIEW."
+    condition = alltrue([
+      for a in values(var.assignments) : contains(
+        ["DATABASE", "SCHEMA", "TABLE", "VIEW", "MATERIALIZED VIEW", "DYNAMIC TABLE", "COLUMN"],
+        upper(a.object_type)
+      )
+    ])
+    error_message = "object_type must be one of DATABASE, SCHEMA, TABLE, VIEW, MATERIALIZED VIEW, DYNAMIC TABLE, COLUMN."
   }
 
-  # --- Identifiers ---------------------------------------------------------
+  # --- Objects -------------------------------------------------------------
   validation {
-    condition     = alltrue([for a in values(var.assignments) : length(a.object_identifiers) > 0])
-    error_message = "Each assignment needs at least one object identifier."
+    condition     = alltrue([for a in values(var.assignments) : length(a.objects) > 0])
+    error_message = "Each assignment needs at least one object."
   }
 
   validation {
     condition = alltrue(flatten([
       for a in values(var.assignments) : [
-        for id in a.object_identifiers : alltrue([
-          for part in split(".", replace(id, "\"", "")) : can(regex("^[A-Za-z_][A-Za-z0-9_$]*$", part))
+        for o in a.objects : alltrue([
+          for part in compact([o.database, o.schema, o.table, o.column]) :
+          can(regex("^[A-Za-z_][A-Za-z0-9_$]*$", part))
         ])
       ]
     ]))
-    error_message = "object_identifiers must be dotted plain identifiers, e.g. APP_DB.PUBLIC.CUSTOMERS.EMAIL."
+    error_message = "database, schema, table and column must be plain identifiers (no dots or quotes)."
   }
 
-  # Catch the classic mistake: a column given as DB.SCHEMA.TABLE, a table
-  # given as DB.SCHEMA, and so on. Types not listed here are not checked.
+  # Each type needs exactly the right parts: no missing ones, no extras.
   validation {
     condition = alltrue(flatten([
       for a in values(var.assignments) : [
-        for id in a.object_identifiers :
-        lookup({
-          COLUMN              = 4
-          TABLE               = 3
-          VIEW                = 3
-          "MATERIALIZED VIEW" = 3
-          "DYNAMIC TABLE"     = 3
-          STAGE               = 3
-          SCHEMA              = 2
-          DATABASE            = 1
-          WAREHOUSE           = 1
-          ROLE                = 1
-          USER                = 1
-        }, upper(a.object_type), length(split(".", id))) == length(split(".", id))
+        for o in a.objects :
+        [o.schema != null, o.table != null, o.column != null] == lookup({
+          DATABASE            = [false, false, false]
+          SCHEMA              = [true, false, false]
+          TABLE               = [true, true, false]
+          VIEW                = [true, true, false]
+          "MATERIALIZED VIEW" = [true, true, false]
+          "DYNAMIC TABLE"     = [true, true, false]
+          COLUMN              = [true, true, true]
+        }, upper(a.object_type), [])
       ]
     ]))
-    error_message = "Wrong number of name parts for the object_type: COLUMN = DB.SCHEMA.TABLE.COLUMN, TABLE/VIEW = DB.SCHEMA.OBJECT, SCHEMA = DB.SCHEMA, DATABASE/WAREHOUSE/ROLE/USER = NAME."
+    error_message = "Wrong parts for the object_type. DATABASE: database. SCHEMA: database + schema. TABLE/VIEW: database + schema + table. COLUMN: database + schema + table + column."
   }
 
   validation {
     condition = alltrue([
       for a in values(var.assignments) :
-      length(a.object_identifiers) == length(distinct([for id in a.object_identifiers : upper(replace(id, "\"", ""))]))
+      length(a.objects) == length(distinct([
+        for o in a.objects : upper(join(".", compact([o.database, o.schema, o.table, o.column])))
+      ]))
     ])
-    error_message = "object_identifiers must not repeat within an assignment."
+    error_message = "The same object is listed twice in one assignment."
   }
 
   # --- Uniqueness ----------------------------------------------------------
-  # The provider identifies an association by tag | value | object_type, so
-  # two entries sharing that triple would fight over one resource.
   validation {
     condition = length(var.assignments) == length(distinct([
       for a in values(var.assignments) : "${upper(a.tag)}|${a.value}|${upper(a.object_type)}"
     ]))
-    error_message = "Two assignments share the same tag + value + object_type. Merge their object_identifiers into one entry."
+    error_message = "Two assignments share the same tag + value + object_type. Merge their objects into one entry."
   }
 
-  # One object can hold only one value per tag.
   validation {
     condition = length(flatten([
       for a in values(var.assignments) : [
-        for id in a.object_identifiers : "${upper(a.tag)}|${upper(a.object_type)}|${upper(replace(id, "\"", ""))}"
+        for o in a.objects : upper("${a.tag}|${a.object_type}|${join(".", compact([o.database, o.schema, o.table, o.column]))}")
       ]
     ])) == length(distinct(flatten([
       for a in values(var.assignments) : [
-        for id in a.object_identifiers : "${upper(a.tag)}|${upper(a.object_type)}|${upper(replace(id, "\"", ""))}"
+        for o in a.objects : upper("${a.tag}|${a.object_type}|${join(".", compact([o.database, o.schema, o.table, o.column]))}")
       ]
     ])))
     error_message = "An object is given two values for the same tag. An object can hold only one value per tag."
